@@ -12,12 +12,14 @@ import type {
   TaskCreateInput,
 } from "@/lib/types";
 import { TaskCreateInputSchema } from "@/lib/types";
+import { createTraceLogger, TraceRecorder, type TraceRecord } from "@/lib/tracing/trace";
 
 config({ path: ".env.local" });
 config();
 
 const ORCHESTRATOR = "orchestrator";
 const EXECUTOR = "execution-node";
+const traceRecorder = new TraceRecorder({ logger: createTraceLogger() });
 const app = express();
 app.use(express.json());
 app.use((_req, res, next) => {
@@ -204,29 +206,72 @@ app.get("/stream/:taskId", (req, res) => {
 });
 
 async function runPipeline(taskId: string, task: Task): Promise<void> {
+  const discovery = traceRecorder.start({
+    taskId,
+    stage: "discovery",
+    agent: ORCHESTRATOR,
+    transport: "direct",
+  });
   emit({
     taskId,
     type: "discovery.completed",
     fromAgent: ORCHESTRATOR,
     layer: "stellar",
     payloadPreview: "Reading agent identities from Stellar Testnet account data",
+    trace: discovery.record,
   });
 
-  const agents = await discoverAgents();
-  const researcher = agents.find((agent) => agent.role === "researcher");
-  const evaluator = agents.find((agent) => agent.role === "evaluator");
-  const executor = agents.find((agent) => agent.role === "executor");
-  if (!researcher || !evaluator || !executor) {
+  let agents: Awaited<ReturnType<typeof discoverAgents>>;
+  try {
+    agents = await discoverAgents();
+  } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : "Stellar discovery failed";
     emit({
       taskId,
       type: "execution.failed",
       fromAgent: ORCHESTRATOR,
       layer: "stellar",
-      payloadPreview: "Stellar registry is missing a required agent role",
+      payloadPreview: detail,
+      trace: traceRecorder.fail(discovery.context, detail),
     });
     return;
   }
 
+  const researcher = agents.find((agent) => agent.role === "researcher");
+  const evaluator = agents.find((agent) => agent.role === "evaluator");
+  const executor = agents.find((agent) => agent.role === "executor");
+  if (!researcher || !evaluator || !executor) {
+    const detail = "Stellar registry is missing a required agent role";
+    emit({
+      taskId,
+      type: "execution.failed",
+      fromAgent: ORCHESTRATOR,
+      layer: "stellar",
+      payloadPreview: detail,
+      trace: traceRecorder.fail(discovery.context, detail),
+    });
+    return;
+  }
+
+  emit({
+    taskId,
+    type: "discovery.completed",
+    fromAgent: ORCHESTRATOR,
+    layer: "stellar",
+    payloadPreview: `Resolved ${agents.length} agents: ${agents.map((agent) => agent.name).join(", ")}`,
+    trace: traceRecorder.succeed(
+      discovery.context,
+      `Resolved ${agents.length} agents`
+    ),
+  });
+
+  const researchSpan = traceRecorder.start({
+    taskId,
+    stage: "research",
+    agent: researcher.name,
+    transport: "direct",
+  });
   emit({
     taskId,
     type: "skill.invoked",
@@ -235,12 +280,28 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
     skill: "analyze_token",
     layer: "gensyn",
     payloadPreview: `Invoking analyze_token on ${researcher.name}`,
+    trace: researchSpan.record,
   });
-  const research = (await analyzeToken({
-    task_id: taskId,
-    prompt: task.prompt,
-    category: task.category,
-  })) as Record<string, unknown>;
+  let research: Record<string, unknown>;
+  try {
+    research = (await analyzeToken({
+      task_id: taskId,
+      prompt: task.prompt,
+      category: task.category,
+    })) as Record<string, unknown>;
+  } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : "research-alpha failed";
+    emit({
+      taskId,
+      type: "execution.failed",
+      fromAgent: researcher.name,
+      layer: "gensyn",
+      payloadPreview: detail,
+      trace: traceRecorder.fail(researchSpan.context, detail),
+    });
+    return;
+  }
   emit({
     taskId,
     type: "skill.responded",
@@ -249,8 +310,15 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
     layer: "gensyn",
     payloadPreview: `Research complete: sentiment=${research.sentiment ?? "?"}`,
     data: research,
+    trace: traceRecorder.succeed(researchSpan.context, "analyze_token completed"),
   });
 
+  const riskSpan = traceRecorder.start({
+    taskId,
+    stage: "risk",
+    agent: evaluator.name,
+    transport: "direct",
+  });
   emit({
     taskId,
     type: "skill.invoked",
@@ -259,12 +327,37 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
     skill: "score_risk",
     layer: "gensyn",
     payloadPreview: "Forwarding findings for risk scoring",
+    trace: riskSpan.record,
   });
-  const risk = (await scoreRisk({
-    task_id: taskId,
-    findings: research,
-    threshold: 6,
-  })) as Record<string, unknown>;
+  let risk: Record<string, unknown>;
+  let riskTrace: TraceRecord | undefined;
+  try {
+    risk = (await scoreRisk({
+      task_id: taskId,
+      findings: research,
+      threshold: 6,
+    })) as Record<string, unknown>;
+    const approved = risk.decision === "approved";
+    riskTrace = traceRecorder.end(
+      riskSpan.context,
+      approved ? "succeeded" : "rejected",
+      approved
+        ? "score_risk completed"
+        : `score_risk completed with decision ${risk.decision ?? "unknown"}`
+    );
+  } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : "risk-sentinel failed";
+    emit({
+      taskId,
+      type: "execution.failed",
+      fromAgent: evaluator.name,
+      layer: "gensyn",
+      payloadPreview: detail,
+      trace: traceRecorder.fail(riskSpan.context, detail),
+    });
+    return;
+  }
   emit({
     taskId,
     type: "skill.responded",
@@ -273,6 +366,7 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
     layer: "gensyn",
     payloadPreview: `Risk score ${risk.risk_score ?? "?"}/10 — ${risk.decision ?? "?"}`,
     data: risk,
+    trace: riskTrace,
   });
 
   if (risk.decision !== "approved") {
@@ -282,16 +376,24 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
       fromAgent: evaluator.name,
       layer: "system",
       payloadPreview: "Task completed without settlement: risk policy rejected it",
+      trace: riskTrace,
     });
     return;
   }
 
+  const executionSpan = traceRecorder.start({
+    taskId,
+    stage: "execution",
+    agent: EXECUTOR,
+    transport: "direct",
+  });
   emit({
     taskId,
     type: "stellar.authorized",
     fromAgent: EXECUTOR,
     layer: "stellar",
     payloadPreview: `Stellar registry confirms ${evaluator.name} is an evaluator`,
+    trace: executionSpan.record,
   });
   emit({
     taskId,
@@ -301,6 +403,12 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
     payloadPreview: "Signing XLM payment and audit digest for Stellar Testnet",
   });
 
+  const settlementSpan = traceRecorder.start({
+    taskId,
+    stage: "settlement",
+    agent: EXECUTOR,
+    transport: "direct",
+  });
   try {
     const client = new StellarTestnetClient(
       process.env.STELLAR_EXECUTOR_SECRET ?? "",
@@ -332,6 +440,10 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
           `ledger ${result.ledger}`,
         ],
       },
+      trace: traceRecorder.succeed(
+        settlementSpan.context,
+        `settled in ledger ${result.ledger}`
+      ),
     });
     emit({
       taskId,
@@ -351,14 +463,20 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
         txHash: result.txHash,
         ledger: result.ledger,
       },
+      trace: traceRecorder.succeed(executionSpan.context, "execution authorized"),
     });
   } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : "Stellar execution failed";
+    traceRecorder.fail(settlementSpan.context, detail);
+    const failed = traceRecorder.fail(executionSpan.context, detail);
     emit({
       taskId,
       type: "execution.failed",
       fromAgent: EXECUTOR,
       layer: "stellar",
-      payloadPreview: error instanceof Error ? error.message : "Stellar execution failed",
+      payloadPreview: detail,
+      trace: failed,
     });
   }
 }

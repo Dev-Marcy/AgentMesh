@@ -41,6 +41,23 @@ The memo is `agentmesh:<task-id>`. The audit payload hashes the task ID, partici
 
 Because payment and audit operations share one envelope, Stellar&apos;s transaction atomicity guarantees that either all operations commit or none do.
 
+## Task tracing
+
+Every pipeline stage writes a structured trace record through
+`lib/tracing/trace.ts`: `taskId`, `stage` (`discovery`, `research`, `risk`,
+`execution`, `settlement`), `attempt`, `elapsedMs`, `outcome`, and optional
+agent and transport fields.
+
+Direct skill calls measure each stage locally. AXL calls carry a `trace` context
+inside the A2A request envelope, and the delegated agent returns the completed
+record in the response envelope; skill inputs are unchanged. The task detail
+view builds a per-task duration breakdown from the trace records attached to
+coordination events, so a retried, failed, or unfinished stage (a start without
+an end) is visible instead of being buried in logs.
+
+Trace records and JSON log lines pass through `sanitizeTraceRecord` and
+`redactText`, which drop prompts, provider bodies, keys and account secrets.
+
 ## Security boundaries
 
 - Secret seeds are server-side only and excluded by `.gitignore`.

@@ -7,6 +7,7 @@
  * GET  /topology      — mesh state of this node
  */
 import { nanoid } from "nanoid";
+import type { TraceContext } from "@/lib/tracing/trace";
 import type {
   A2AMessage,
   A2AResponse,
@@ -73,7 +74,8 @@ export class AXLClient {
     peerId: string,
     skill: string,
     payload: Record<string, unknown>,
-    timeoutMs = 30000
+    timeoutMs = 30000,
+    trace?: TraceContext
   ): Promise<A2AResponse> {
     const message: A2AMessage = {
       jsonrpc: "2.0",
@@ -91,6 +93,7 @@ export class AXLClient {
                   method: skill,
                   id: nanoid(),
                   params: payload,
+                  ...(trace ? { trace } : {}),
                 },
               }),
             },

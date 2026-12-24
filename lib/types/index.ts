@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TraceRecordSchema } from "@/lib/tracing/trace";
 
 /* Agent — a Stellar-account identity running its own AXL node. */
 export const AgentRoleSchema = z.enum(["researcher", "evaluator", "executor"]);
@@ -101,6 +102,7 @@ export const CoordinationEventSchema = z.object({
   data: z.record(z.string(), z.unknown()).optional(),
   timestamp: z.string(),
   layer: z.enum(["stellar", "gensyn", "system"]).default("gensyn"),
+  trace: TraceRecordSchema.optional(),
 });
 export type CoordinationEvent = z.infer<typeof CoordinationEventSchema>;
 

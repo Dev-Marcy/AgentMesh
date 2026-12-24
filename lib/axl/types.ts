@@ -1,4 +1,5 @@
 /** AXL HTTP API types */
+import type { TraceRecord } from "@/lib/tracing/trace";
 
 export type TopologyResponse = {
   our_ipv6: string;
@@ -31,6 +32,8 @@ export type A2AResponse = {
   id: string | number;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
+  /** Completed trace record returned by the delegated agent. */
+  trace?: TraceRecord;
 };
 
 export type SendResult = { sentBytes: number };

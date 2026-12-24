@@ -9,6 +9,7 @@ import "dotenv/config";
 import { AgentRunner } from "@/agents/shared/runner";
 import { AXLClient } from "@/lib/axl/client";
 import { discoverAgents } from "@/lib/stellar/registry";
+import { deriveTraceContext, type TraceContext } from "@/lib/tracing/trace";
 import { scoreRisk, decideGoNoGo } from "./skills";
 
 const AGENT_NAME = "risk-sentinel";
@@ -18,7 +19,7 @@ const A2A_PORT = 8004;
 const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT);
 const axl = new AXLClient(AXL_PORT);
 
-runner.skill("score_risk", async (params, fromPeerId) => {
+runner.skill("score_risk", async (params, fromPeerId, context) => {
   const taskId = params.task_id as string | undefined;
 
   await runner["emit"]({
@@ -45,7 +46,7 @@ runner.skill("score_risk", async (params, fromPeerId) => {
 
   /* Forward to execution-node if approved */
   if (taskId && result.decision === "approved") {
-    await forwardToExecution(taskId, params, result);
+    await forwardToExecution(taskId, params, result, context?.trace);
   }
 
   return result;
@@ -58,7 +59,8 @@ runner.skill("decide_go_no_go", async (params) => {
 async function forwardToExecution(
   taskId: string,
   originalParams: Record<string, unknown>,
-  riskResult: Record<string, unknown>
+  riskResult: Record<string, unknown>,
+  parentTrace?: TraceContext
 ) {
   try {
     const agents = await discoverAgents();
@@ -80,15 +82,21 @@ async function forwardToExecution(
       payloadPreview: `Approved (score ${riskResult.risk_score}). Forwarding execution intent.`,
     });
 
-    await axl.sendA2A(execAgent.axlPeerId, "execute_intent", {
-      task_id: taskId,
-      approved: true,
-      risk_score: riskResult.risk_score,
-      risk_rationale: riskResult.rationale,
-      original_prompt: originalParams.prompt ?? originalParams.task_prompt,
-      findings: originalParams.findings,
-      requesting_peer: evaluator?.axlPeerId,
-    });
+    await axl.sendA2A(
+      execAgent.axlPeerId,
+      "execute_intent",
+      {
+        task_id: taskId,
+        approved: true,
+        risk_score: riskResult.risk_score,
+        risk_rationale: riskResult.rationale,
+        original_prompt: originalParams.prompt ?? originalParams.task_prompt,
+        findings: originalParams.findings,
+        requesting_peer: evaluator?.axlPeerId,
+      },
+      undefined,
+      parentTrace ? deriveTraceContext(parentTrace, "execution") : undefined
+    );
   } catch (err) {
     console.error("[risk-sentinel] forward to execution failed:", err);
   }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { motion } from "framer-motion";
 import {
@@ -18,10 +18,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { CoordinationTimeline } from "@/components/coordination-timeline";
+import { DurationBreakdown } from "@/components/duration-breakdown";
 import { ExecutionPanel } from "@/components/execution-panel";
 import { TopologyWidget } from "@/components/topology-widget";
 import { cn, relativeTime } from "@/lib/utils";
 import { AGENT_MESH } from "@/lib/constants";
+import { collectTraces } from "@/lib/tracing/trace";
 import type {
   CoordinationEvent,
   ExecutionResult,
@@ -105,6 +107,7 @@ export function TaskDetailClient({
   const { task, events, execution } = snapshot;
   const progressMessage = getProgressMessage(task, events);
   const isRunning = progressMessage !== null;
+  const traces = useMemo(() => collectTraces(events), [events]);
 
   /* SSE subscription for real-time coordination events */
   useEffect(() => {
@@ -295,6 +298,14 @@ export function TaskDetailClient({
 
         {/* Right: execution + topology + participants */}
         <div className="space-y-5">
+          <motion.div
+            initial={{ opacity: 0, x: 16 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.45, delay: 0.12 }}
+          >
+            <DurationBreakdown traces={traces} />
+          </motion.div>
+
           <motion.div
             initial={{ opacity: 0, x: 16 }}
             animate={{ opacity: 1, x: 0 }}

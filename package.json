@@ -13,7 +13,7 @@
     "server:start": "tsx -r tsconfig-paths/register server/index.ts",
     "server:dev": "tsx watch -r tsconfig-paths/register server/index.ts",
     "lint": "eslint",
-    "test": "tsx --test lib/stellar/client.test.ts",
+    "test": "tsx --test lib/stellar/client.test.ts lib/tracing/trace.test.ts",
     "typecheck": "tsc --noEmit",
     "agents:research": "tsx watch agents/research-alpha/index.ts",
     "agents:risk": "tsx watch agents/risk-sentinel/index.ts",

@@ -11,12 +11,35 @@
  * this class, registers its skills, and calls `start()`.
  */
 import { createServer, IncomingMessage, ServerResponse } from "http";
+import {
+  createTraceLogger,
+  TraceContextSchema,
+  TraceRecorder,
+  type TraceContext,
+  type TraceStage,
+} from "@/lib/tracing/trace";
 import type { CoordinationEvent } from "@/lib/types";
+
+export type SkillContext = {
+  /** Correlation from the caller, kept separate from the skill input. */
+  trace?: TraceContext;
+};
 
 export type SkillHandler = (
   params: Record<string, unknown>,
-  fromPeerId?: string
+  fromPeerId?: string,
+  context?: SkillContext
 ) => Promise<unknown>;
+
+const traceRecorder = new TraceRecorder({ logger: createTraceLogger() });
+
+const SKILL_STAGE: Record<string, TraceStage> = {
+  analyze_token: "research",
+  gather_context: "research",
+  score_risk: "risk",
+  decide_go_no_go: "risk",
+  execute_intent: "execution",
+};
 
 export class AgentRunner {
   private skills = new Map<string, SkillHandler>();
@@ -102,15 +125,21 @@ export class AgentRunner {
 
     let skill: string;
     let skillParams: Record<string, unknown>;
+    let incomingTrace: TraceContext | undefined;
 
     if (innerText) {
       try {
         const inner = JSON.parse(innerText as string) as {
           service: string;
-          request: { method: string; params: Record<string, unknown> };
+          request: {
+            method: string;
+            params: Record<string, unknown>;
+            trace?: unknown;
+          };
         };
         skill = inner.service ?? inner.request.method;
         skillParams = inner.request.params ?? {};
+        incomingTrace = parseTraceContext(inner.request.trace);
       } catch {
         skill = (parsed.method as string) ?? "";
         skillParams = (parsed.params as Record<string, unknown>) ?? {};
@@ -137,20 +166,45 @@ export class AgentRunner {
       return;
     }
 
+    const stage = SKILL_STAGE[skill];
+    const taskId =
+      typeof skillParams.task_id === "string" && skillParams.task_id.length > 0
+        ? skillParams.task_id
+        : incomingTrace?.taskId ?? "unknown";
+    const span = stage
+      ? traceRecorder.start({
+          taskId,
+          stage,
+          attempt: incomingTrace?.attempt,
+          agent: this.agentName,
+          transport: "axl",
+          traceId: incomingTrace?.traceId,
+          parentTraceId: incomingTrace?.parentTraceId,
+        })
+      : undefined;
+
     console.log(`[${this.agentName}] ← ${skill} (from ${fromPeerId?.slice(0, 12) ?? "?"}…)`);
 
     try {
-      const result = await handler(skillParams, fromPeerId);
+      const result = await handler(skillParams, fromPeerId, {
+        trace: incomingTrace,
+      });
+      const trace = span
+        ? traceRecorder.succeed(span.context, `${skill} completed`)
+        : undefined;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
           id: parsed.id,
           result,
+          ...(trace ? { trace } : {}),
         })
       );
       console.log(`[${this.agentName}] → ${skill} responded`);
     } catch (err) {
+      const message = err instanceof Error ? err.message : "Internal error";
+      const trace = span ? traceRecorder.fail(span.context, message) : undefined;
       console.error(`[${this.agentName}] ${skill} error:`, err);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -159,12 +213,19 @@ export class AgentRunner {
           id: parsed.id,
           error: {
             code: -32603,
-            message: err instanceof Error ? err.message : "Internal error",
+            message,
           },
+          ...(trace ? { trace } : {}),
         })
       );
     }
   }
+}
+
+function parseTraceContext(value: unknown): TraceContext | undefined {
+  if (!value) return undefined;
+  const parsed = TraceContextSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
 }
 
 function readBody(req: IncomingMessage): Promise<string> {

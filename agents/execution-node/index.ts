@@ -4,12 +4,14 @@ import { AgentRunner } from "@/agents/shared/runner";
 import { isAuthorizedEvaluator } from "@/agents/shared/auth-stellar";
 import { StellarTestnetClient } from "@/lib/stellar/client";
 import { env } from "@/agents/shared/env";
+import { createTraceLogger, TraceRecorder } from "@/lib/tracing/trace";
 
 const AGENT_NAME = "execution-node";
 const AXL_PORT = 9005;
 const A2A_PORT = 8005;
 
 const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT);
+const traceRecorder = new TraceRecorder({ logger: createTraceLogger() });
 
 runner.skill("execute_intent", async (params, fromPeerId) => {
   const taskId = String(params.task_id ?? "unknown");
@@ -49,6 +51,12 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
     env.stellarExecutorSecret,
     env.stellarHorizonUrl
   );
+  const settlement = traceRecorder.start({
+    taskId,
+    stage: "settlement",
+    agent: AGENT_NAME,
+    transport: "axl",
+  });
 
   await runner["emit"]({
     taskId,
@@ -87,6 +95,10 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
           `ledger ${result.ledger}`,
         ],
       },
+      trace: traceRecorder.succeed(
+        settlement.context,
+        `settled in ledger ${result.ledger}`
+      ),
     });
 
     await runner["emit"]({
@@ -111,12 +123,15 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
       },
     });
   } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : "Stellar execution failed";
     await runner["emit"]({
       taskId,
       type: "execution.failed",
       fromAgent: AGENT_NAME,
       layer: "stellar",
-      payloadPreview: error instanceof Error ? error.message : "Stellar execution failed",
+      payloadPreview: detail,
+      trace: traceRecorder.fail(settlement.context, detail),
     });
   }
 }

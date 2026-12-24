@@ -12,6 +12,7 @@ import "dotenv/config";
 import { AgentRunner } from "@/agents/shared/runner";
 import { AXLClient } from "@/lib/axl/client";
 import { discoverAgents } from "@/lib/stellar/registry";
+import { deriveTraceContext, type TraceContext } from "@/lib/tracing/trace";
 import { analyzeToken, gatherContext } from "./skills";
 
 const AGENT_NAME = "research-alpha";
@@ -24,7 +25,7 @@ const axl = new AXLClient(AXL_PORT);
 /* Shared task context passed between skills when in a multi-step pipeline */
 const taskContexts = new Map<string, Record<string, unknown>>();
 
-runner.skill("analyze_token", async (params, fromPeerId) => {
+runner.skill("analyze_token", async (params, fromPeerId, context) => {
   const taskId = params.task_id as string | undefined;
 
   await runner["emit"]({
@@ -52,7 +53,7 @@ runner.skill("analyze_token", async (params, fromPeerId) => {
   /* Forward to risk-sentinel over AXL */
   if (taskId) {
     taskContexts.set(taskId, { ...params, findings });
-    await forwardToRisk(taskId, findings, fromPeerId);
+    await forwardToRisk(taskId, findings, fromPeerId, context?.trace);
   }
 
   return findings;
@@ -78,7 +79,8 @@ runner.skill("gather_context", async (params, fromPeerId) => {
 async function forwardToRisk(
   taskId: string,
   findings: Record<string, unknown>,
-  fromPeerId?: string
+  fromPeerId?: string,
+  parentTrace?: TraceContext
 ) {
   try {
     const agents = await discoverAgents();
@@ -100,10 +102,16 @@ async function forwardToRisk(
       payloadPreview: "Forwarding research findings for risk scoring",
     });
 
-    await axl.sendA2A(riskAgent.axlPeerId, "score_risk", {
-      task_id: taskId,
-      findings,
-    });
+    await axl.sendA2A(
+      riskAgent.axlPeerId,
+      "score_risk",
+      {
+        task_id: taskId,
+        findings,
+      },
+      undefined,
+      parentTrace ? deriveTraceContext(parentTrace, "risk") : undefined
+    );
   } catch (err) {
     console.error("[research-alpha] forward to risk failed:", err);
   }
