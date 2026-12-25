@@ -5,27 +5,66 @@
  * Fallback: direct skill invocation (real LLM + Stellar Testnet, no AXL transport)
  */
 import { discoverAgents } from "@/lib/stellar/registry";
+import { selectAgentForSkill, type SkillSelectionRejection } from "@/lib/skills/dispatch";
 import { AXLClient } from "@/lib/axl/client";
-import { appendEvent, updateTaskFromEvent, getTask } from "@/lib/store/tasks";
+import { appendEvent, getTask } from "@/lib/store/tasks";
 import bus from "@/lib/events/bus";
+import {
+  describeRiskOutcome,
+  failedEvaluation,
+  readRiskEvaluation,
+  settleIfApproved,
+  type ApprovedEvaluation,
+  type RiskEvaluation,
+} from "@/lib/risk/policy";
 import { nanoid } from "nanoid";
-import { createTraceLogger, TraceRecorder, type TraceRecord } from "@/lib/tracing/trace";
 import type { Agent, CoordinationEvent } from "@/lib/types";
+import { validateTokenResearch } from "@/lib/research/findings";
 
 const ORCHESTRATOR_AGENT = "orchestrator";
 const ORCHESTRATOR_AXL_PORT = 9002;
 
-const traceRecorder = new TraceRecorder({ logger: createTraceLogger() });
+import { createStageTracker } from "@/lib/tracing/trace";
+const trackStage = createStageTracker();
 
 function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
   const full: CoordinationEvent = {
     ...event,
+    trace: trackStage(event),
     id: nanoid(),
     timestamp: new Date().toISOString(),
   };
   appendEvent(full);
-  updateTaskFromEvent(full);
   bus.publish(full);
+}
+
+/** Put the validated outcome on the timeline and settle only if approved. */
+async function applyRiskDecision(
+  taskId: string,
+  sentinel: Agent,
+  risk: RiskEvaluation,
+  settle: (approved: ApprovedEvaluation) => Promise<void>,
+): Promise<void> {
+  emit({
+    taskId,
+    type: "skill.responded",
+    fromAgent: sentinel.name,
+    skill: "score_risk",
+    layer: "gensyn",
+    payloadPreview: describeRiskOutcome(risk),
+    data: risk,
+  });
+
+  await settleIfApproved(risk, {
+    settle,
+    blocked: (blocked) => {
+      emit({ taskId, type: "execution.failed", fromAgent: sentinel.name, layer: "stellar", payloadPreview: describeRiskOutcome(blocked) });
+      // A failed evaluation leaves the task failed; a valid "no" completes it.
+      if (blocked.status === "evaluated") {
+        emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Task completed: no-go decision from risk-sentinel" });
+      }
+    },
+  });
 }
 
 async function axlAvailable(): Promise<boolean> {
@@ -45,55 +84,68 @@ export async function runTaskPipeline(taskId: string): Promise<void> {
   const task = record.task;
 
   /* ── 1. Discover agents via Stellar account data ───────────────────── */
-  const discovery = traceRecorder.start({
-    taskId,
-    stage: "discovery",
-    agent: ORCHESTRATOR_AGENT,
-    transport: "direct",
-  });
   emit({
     taskId,
     type: "discovery.completed",
     fromAgent: ORCHESTRATOR_AGENT,
     layer: "stellar",
     payloadPreview: "Discovering agents from Stellar Testnet account data…",
-    trace: discovery.record,
   });
 
   let agents: Agent[];
   try {
     agents = await discoverAgents();
   } catch (err) {
-    const detail = err instanceof Error ? err.message : "unknown";
     emit({
       taskId,
       type: "execution.failed",
       fromAgent: ORCHESTRATOR_AGENT,
       layer: "stellar",
-      payloadPreview: `Stellar discovery failed: ${detail}`,
-      trace: traceRecorder.fail(discovery.context, detail),
+      payloadPreview: `Stellar discovery failed: ${err instanceof Error ? err.message : "unknown"}`,
     });
     return;
   }
 
-  const researcher = agents.find((a) => a.role === "researcher");
-  const sentinel = agents.find((a) => a.role === "evaluator");
-  const executor = agents.find((a) => a.role === "executor");
+  const researcherSelection = selectAgentForSkill(agents, "analyze_token");
+  const sentinelSelection = selectAgentForSkill(agents, "score_risk");
+  const executorSelection = selectAgentForSkill(agents, "execute_intent");
 
-  if (!researcher || !sentinel || !executor) {
+  if (
+    !researcherSelection.ok ||
+    !sentinelSelection.ok ||
+    !executorSelection.ok
+  ) {
+    const failures: SkillSelectionRejection[] = [
+      researcherSelection,
+      sentinelSelection,
+      executorSelection,
+    ].filter((selection): selection is SkillSelectionRejection => !selection.ok);
+    const missingCapabilities = [
+      ...new Set(failures.flatMap((failure) => failure.missingCapabilities)),
+    ];
     emit({
       taskId,
       type: "execution.failed",
       fromAgent: ORCHESTRATOR_AGENT,
       layer: "stellar",
-      payloadPreview: "Missing required agents in the Stellar registry",
-      trace: traceRecorder.fail(
-        discovery.context,
-        "Missing required agents in the Stellar registry"
-      ),
+      payloadPreview: `Missing required capabilities: ${missingCapabilities.join(", ") || "none"}`,
+      data: {
+        reason: failures[0].reason,
+        missingCapabilities,
+        failures: failures.map((failure) => ({
+          skill: failure.skill,
+          reason: failure.reason,
+          missingCapabilities: failure.missingCapabilities,
+          diagnostics: failure.diagnostics,
+        })),
+      },
     });
     return;
   }
+
+  const researcher = researcherSelection.agent;
+  const sentinel = sentinelSelection.agent;
+  const executor = executorSelection.agent;
 
   emit({
     taskId,
@@ -101,10 +153,6 @@ export async function runTaskPipeline(taskId: string): Promise<void> {
     fromAgent: ORCHESTRATOR_AGENT,
     layer: "stellar",
     payloadPreview: `Resolved ${agents.length} agents: ${agents.map((a) => a.name).join(", ")}`,
-    trace: traceRecorder.succeed(
-      discovery.context,
-      `Resolved ${agents.length} agents`
-    ),
   });
 
   const useAXL = researcher.axlPeerId && sentinel.axlPeerId && executor.axlPeerId && await axlAvailable();
@@ -134,12 +182,6 @@ async function runViaAXL(
   const axl = new AXLClient(ORCHESTRATOR_AXL_PORT);
 
   /* ── Research ── */
-  const research = traceRecorder.start({
-    taskId,
-    stage: "research",
-    agent: researcher.name,
-    transport: "axl",
-  });
   emit({
     taskId,
     type: "axl.send",
@@ -149,7 +191,6 @@ async function runViaAXL(
     skill: "analyze_token",
     layer: "gensyn",
     payloadPreview: `Dispatching to ${researcher.name} via AXL`,
-    trace: research.record,
   });
 
   let researchResult: Record<string, unknown>;
@@ -158,11 +199,11 @@ async function runViaAXL(
       task_id: taskId,
       prompt: task.prompt,
       category: task.category,
-    }, 45_000, research.context);
+    }, 45_000);
     if (resp.error) throw new Error(resp.error.message);
-    researchResult = (resp.result as Record<string, unknown>) ?? {};
-    const agentTrace =
-      resp.trace?.traceId === research.context.traceId ? resp.trace : undefined;
+    /* Delegated output is untrusted too: only validated findings may be
+       presented on the timeline or forwarded to risk scoring. */
+    researchResult = { ...validateTokenResearch(resp.result) };
     emit({
       taskId,
       type: "skill.responded",
@@ -171,33 +212,19 @@ async function runViaAXL(
       layer: "gensyn",
       payloadPreview: `Research complete: sentiment=${researchResult.sentiment ?? "?"}, volatility=${researchResult.volatility24h ?? "?"}`,
       data: researchResult,
-      trace: traceRecorder.succeed(
-        research.context,
-        agentTrace
-          ? `analyze_token completed on ${agentTrace.agent ?? researcher.name}`
-          : "analyze_token completed"
-      ),
     });
   } catch (err) {
-    const detail = err instanceof Error ? err.message : "connection failed";
     emit({
       taskId,
       type: "execution.failed",
       fromAgent: researcher.name,
       layer: "gensyn",
-      payloadPreview: `research-alpha AXL error: ${detail}`,
-      trace: traceRecorder.fail(research.context, detail),
+      payloadPreview: err instanceof Error ? err.message : "research-alpha AXL error: connection failed",
     });
     return;
   }
 
   /* ── Risk ── */
-  const risk = traceRecorder.start({
-    taskId,
-    stage: "risk",
-    agent: sentinel.name,
-    transport: "axl",
-  });
   emit({
     taskId,
     type: "axl.send",
@@ -207,114 +234,57 @@ async function runViaAXL(
     skill: "score_risk",
     layer: "gensyn",
     payloadPreview: `Forwarding findings to ${sentinel.name} for risk scoring`,
-    trace: risk.record,
   });
 
-  let riskResult: Record<string, unknown>;
-  let riskTrace: TraceRecord | undefined;
+  let risk: RiskEvaluation;
   try {
     const resp = await axl.sendA2A(sentinel.axlPeerId!, "score_risk", {
       task_id: taskId,
       findings: researchResult,
-      threshold: 6.0,
-    }, 45_000, risk.context);
+    }, 45_000);
     if (resp.error) throw new Error(resp.error.message);
-    riskResult = (resp.result as Record<string, unknown>) ?? {};
-    const agentTrace =
-      resp.trace?.traceId === risk.context.traceId ? resp.trace : undefined;
-    const approved = riskResult.decision === "approved";
-    const detail = agentTrace
-      ? `score_risk completed on ${agentTrace.agent ?? sentinel.name}`
-      : "score_risk completed";
-    riskTrace = traceRecorder.end(
-      risk.context,
-      approved ? "succeeded" : "rejected",
-      approved ? detail : `${detail} with decision ${riskResult.decision ?? "unknown"}`
-    );
-    emit({
-      taskId,
-      type: "skill.responded",
-      fromAgent: sentinel.name,
-      skill: "score_risk",
-      layer: "gensyn",
-      payloadPreview: `Risk score: ${riskResult.risk_score ?? "?"}/10 — decision: ${riskResult.decision ?? "?"}`,
-      data: riskResult,
-      trace: riskTrace,
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : "connection failed";
-    emit({
-      taskId,
-      type: "execution.failed",
-      fromAgent: sentinel.name,
-      layer: "gensyn",
-      payloadPreview: `risk-sentinel AXL error: ${detail}`,
-      trace: traceRecorder.fail(risk.context, detail),
-    });
-    return;
+    risk = readRiskEvaluation(resp.result);
+  } catch {
+    // The peer's error text is untrusted and may carry provider output.
+    risk = failedEvaluation("evaluator_unavailable");
   }
 
-  if (riskResult.decision !== "approved") {
+  await applyRiskDecision(taskId, sentinel, risk, async (approved) => {
+    if (task.category !== "execution-request") {
+      emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Read-only task completed without settlement" });
+      return;
+    }
     emit({
       taskId,
-      type: "execution.failed",
-      fromAgent: sentinel.name,
-      layer: "stellar",
-      payloadPreview: `Risk rejected (score ${riskResult.risk_score}/10)`,
-      trace: riskTrace,
-    });
-    emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Task completed: no-go decision" });
-    return;
-  }
-
-  const execution = traceRecorder.start({
-    taskId,
-    stage: "execution",
-    agent: executor.name,
-    transport: "axl",
-  });
-  emit({
-    taskId,
-    type: "axl.send",
-    fromAgent: ORCHESTRATOR_AGENT,
-    toAgent: executor.name,
-    toPeerId: executor.axlPeerId,
-    skill: "execute_intent",
-    layer: "gensyn",
-    payloadPreview: `Risk approved — dispatching to ${executor.name}`,
-    trace: execution.record,
-  });
-
-  try {
-    const resp = await axl.sendA2A(executor.axlPeerId!, "execute_intent", {
-      task_id: taskId,
-      original_prompt: task.prompt,
-      risk_score: riskResult.risk_score,
-      risk_rationale: riskResult.rationale,
-      approved: true,
-      requesting_peer: sentinel.axlPeerId,
-    }, 120_000, execution.context);
-    if (resp.error) throw new Error(resp.error.message);
-    emit({
-      taskId,
-      type: "skill.responded",
-      fromAgent: executor.name,
+      type: "axl.send",
+      fromAgent: ORCHESTRATOR_AGENT,
+      toAgent: executor.name,
+      toPeerId: executor.axlPeerId,
       skill: "execute_intent",
       layer: "gensyn",
-      payloadPreview: "execute_intent accepted by execution-node",
-      trace: traceRecorder.succeed(execution.context, "execute_intent accepted"),
+      payloadPreview: `Risk approved — dispatching to ${executor.name}`,
     });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : "Execution error";
-    emit({
-      taskId,
-      type: "execution.failed",
-      fromAgent: ORCHESTRATOR_AGENT,
-      layer: "stellar",
-      payloadPreview: detail,
-      trace: traceRecorder.fail(execution.context, detail),
-    });
-  }
+
+    try {
+      const resp = await axl.sendA2A(executor.axlPeerId!, "execute_intent", {
+        task_id: taskId,
+        original_prompt: task.prompt,
+        risk_score: approved.risk_score,
+        risk_rationale: approved.rationale,
+        approved: true,
+        requesting_peer: sentinel.axlPeerId,
+      }, 120_000);
+      if (resp.error) throw new Error(resp.error.message);
+    } catch (err) {
+      emit({
+        taskId,
+        type: "execution.failed",
+        fromAgent: ORCHESTRATOR_AGENT,
+        layer: "stellar",
+        payloadPreview: err instanceof Error ? err.message : "Execution error",
+      });
+    }
+  });
 }
 
 async function runDirect(
@@ -329,12 +299,6 @@ async function runDirect(
   const { executeIntent } = await import("@/agents/execution-node/skills");
 
   /* ── Research ── */
-  const research = traceRecorder.start({
-    taskId,
-    stage: "research",
-    agent: researcher.name,
-    transport: "direct",
-  });
   emit({
     taskId,
     type: "skill.invoked",
@@ -343,7 +307,6 @@ async function runDirect(
     skill: "analyze_token",
     layer: "gensyn",
     payloadPreview: `Invoking analyze_token on ${researcher.name}`,
-    trace: research.record,
   });
 
   let researchResult: Record<string, unknown>;
@@ -357,28 +320,19 @@ async function runDirect(
       layer: "gensyn",
       payloadPreview: `Research complete: sentiment=${researchResult.sentiment ?? "?"}, volatility=${researchResult.volatility24h ?? "?"}`,
       data: researchResult,
-      trace: traceRecorder.succeed(research.context, "analyze_token completed"),
     });
   } catch (err) {
-    const detail = err instanceof Error ? err.message : "failed";
     emit({
       taskId,
       type: "execution.failed",
       fromAgent: researcher.name,
       layer: "gensyn",
-      payloadPreview: `research-alpha error: ${detail}`,
-      trace: traceRecorder.fail(research.context, detail),
+      payloadPreview: err instanceof Error ? err.message : "research-alpha error: failed",
     });
     return;
   }
 
   /* ── Risk ── */
-  const risk = traceRecorder.start({
-    taskId,
-    stage: "risk",
-    agent: sentinel.name,
-    transport: "direct",
-  });
   emit({
     taskId,
     type: "skill.invoked",
@@ -387,102 +341,44 @@ async function runDirect(
     skill: "score_risk",
     layer: "gensyn",
     payloadPreview: `Forwarding findings to ${sentinel.name} for risk scoring`,
-    trace: risk.record,
   });
 
-  let riskResult: Record<string, unknown>;
-  let riskTrace: TraceRecord | undefined;
-  try {
-    riskResult = await scoreRisk({ task_id: taskId, findings: researchResult, threshold: 6.0 }) as Record<string, unknown>;
-    const approved = riskResult.decision === "approved";
-    riskTrace = traceRecorder.end(
-      risk.context,
-      approved ? "succeeded" : "rejected",
-      approved
-        ? "score_risk completed"
-        : `score_risk completed with decision ${riskResult.decision ?? "unknown"}`
-    );
-    emit({
-      taskId,
-      type: "skill.responded",
-      fromAgent: sentinel.name,
-      skill: "score_risk",
-      layer: "gensyn",
-      payloadPreview: `Risk score: ${riskResult.risk_score ?? "?"}/10 — decision: ${riskResult.decision ?? "?"}`,
-      data: riskResult,
-      trace: riskTrace,
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : "failed";
-    emit({
-      taskId,
-      type: "execution.failed",
-      fromAgent: sentinel.name,
-      layer: "gensyn",
-      payloadPreview: `risk-sentinel error: ${detail}`,
-      trace: traceRecorder.fail(risk.context, detail),
-    });
-    return;
-  }
-
-  if (riskResult.decision !== "approved") {
-    emit({
-      taskId,
-      type: "execution.failed",
-      fromAgent: sentinel.name,
-      layer: "stellar",
-      payloadPreview: `Risk rejected (score ${riskResult.risk_score}/10 < 6.0 threshold)`,
-      trace: riskTrace,
-    });
-    emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Task completed: no-go decision from risk-sentinel" });
-    return;
-  }
+  // scoreRisk reports provider and parsing problems as a failed evaluation.
+  const risk = await scoreRisk({ task_id: taskId, findings: researchResult });
 
   /* ── Execution ── */
-  const execution = traceRecorder.start({
-    taskId,
-    stage: "execution",
-    agent: executor.name,
-    transport: "direct",
-  });
-  emit({
-    taskId,
-    type: "skill.invoked",
-    fromAgent: ORCHESTRATOR_AGENT,
-    toAgent: executor.name,
-    skill: "execute_intent",
-    layer: "gensyn",
-    payloadPreview: `Risk approved (${riskResult.risk_score}/10) — invoking execute_intent`,
-    trace: execution.record,
-  });
-
-  try {
-    await executeIntent({
-      task_id: taskId,
-      original_prompt: task.prompt,
-      risk_score: riskResult.risk_score,
-      risk_rationale: riskResult.rationale,
-      approved: true,
-      requesting_peer: sentinel.axlPeerId ?? "direct",
-    });
+  await applyRiskDecision(taskId, sentinel, risk, async (approved) => {
+    if (task.category !== "execution-request") {
+      emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Read-only task completed without settlement" });
+      return;
+    }
     emit({
       taskId,
-      type: "skill.responded",
-      fromAgent: executor.name,
+      type: "skill.invoked",
+      fromAgent: ORCHESTRATOR_AGENT,
+      toAgent: executor.name,
       skill: "execute_intent",
       layer: "gensyn",
-      payloadPreview: "execute_intent completed",
-      trace: traceRecorder.succeed(execution.context, "execute_intent completed"),
+      payloadPreview: `Risk approved (${approved.risk_score}/10) — invoking execute_intent`,
     });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : "Execution error";
-    emit({
-      taskId,
-      type: "execution.failed",
-      fromAgent: executor.name,
-      layer: "stellar",
-      payloadPreview: detail,
-      trace: traceRecorder.fail(execution.context, detail),
-    });
-  }
+
+    try {
+      await executeIntent({
+        task_id: taskId,
+        original_prompt: task.prompt,
+        risk_score: approved.risk_score,
+        risk_rationale: approved.rationale,
+        approved: true,
+        requesting_peer: sentinel.axlPeerId ?? "direct",
+      });
+    } catch (err) {
+      emit({
+        taskId,
+        type: "execution.failed",
+        fromAgent: executor.name,
+        layer: "stellar",
+        payloadPreview: err instanceof Error ? err.message : "Execution error",
+      });
+    }
+  });
 }

@@ -1,62 +1,24 @@
-import { NextResponse } from "next/server";
 import { BACKEND_URL } from "@/lib/backend";
+import { proxyJson } from "@/lib/backend-proxy";
 
-async function proxyTasks(init: RequestInit) {
-  let upstream: Response;
-  try {
-    upstream = await fetch(`${BACKEND_URL}/tasks`, init);
-  } catch (error) {
-    console.error("[tasks] Could not reach backend", error);
-    return NextResponse.json(
-      { error: "The AgentMesh backend is unavailable. For local development, run pnpm server:dev." },
-      { status: 503 }
-    );
-  }
-
-  const renderRouting = upstream.headers.get("x-render-routing");
-  if (upstream.status === 503 && renderRouting === "suspend") {
-    return NextResponse.json(
-      { error: "The AgentMesh backend is suspended on Render." },
-      { status: 503 }
-    );
-  }
-  if (upstream.status === 404 && renderRouting === "no-server") {
-    return NextResponse.json(
-      { error: "Render has no service at the configured AgentMesh backend URL." },
-      { status: 502 }
-    );
-  }
-
-  try {
-    const data = await upstream.json();
-    return NextResponse.json(data, { status: upstream.status });
-  } catch {
-    console.error("[tasks] Invalid response from backend", {
-      status: upstream.status,
-      contentType: upstream.headers.get("content-type"),
-    });
-    if (upstream.status === 503) {
-      return NextResponse.json(
-        { error: "The AgentMesh backend is temporarily unavailable." },
-        { status: 503 }
-      );
-    }
-    return NextResponse.json(
-      { error: "The AgentMesh backend returned an invalid response." },
-      { status: 502 }
-    );
-  }
-}
-
-export async function GET() {
-  return proxyTasks({ cache: "no-store" });
+export async function GET(request: Request) {
+  return proxyJson(BACKEND_URL, "/tasks", request);
 }
 
 export async function POST(request: Request) {
-  const body = await request.json().catch(() => null);
-  return proxyTasks({
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    if (request.signal.aborted) return new Response(null, { status: 499 });
+    return Response.json({ error: "Request body must be valid JSON." }, { status: 400 });
+  }
+  const headers = new Headers({ "Content-Type": "application/json" });
+  const key = request.headers.get("Idempotency-Key");
+  if (key !== null) headers.set("Idempotency-Key", key);
+  return proxyJson(BACKEND_URL, "/tasks", request, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
 }

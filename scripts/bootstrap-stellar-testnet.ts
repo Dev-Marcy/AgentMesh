@@ -10,15 +10,14 @@ import {
   Operation,
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
+import { networkConfig } from "@/lib/config/runtime";
 
 const root = process.cwd();
 const envPath = path.join(root, ".env.local");
 config({ path: envPath });
 
-const horizonUrl =
-  process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org";
-const friendbotUrl =
-  process.env.STELLAR_FRIENDBOT_URL ?? "https://friendbot.stellar.org";
+// Only the network is checked: this script is what creates the other values.
+const { horizonUrl, friendbotUrl } = networkConfig(process.env);
 const server = new Horizon.Server(horizonUrl);
 
 const existing = fs.existsSync(envPath)

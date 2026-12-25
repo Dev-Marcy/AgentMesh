@@ -508,3 +508,35 @@ export function formatDuration(ms: number): string {
   const seconds = Math.round((ms % 60_000) / 1000);
   return `${minutes}m ${seconds}s`;
 }
+
+// Keep only a bounded number of in-flight stages per process. Task payloads
+// never enter the tracing context or the logger.
+export function createStageTracker() {
+  const active = new Map<string, { recorder: TraceRecorder; span: TraceSpan }>();
+  return (event: {
+    taskId: string; type: string; skill?: string; data?: Record<string, unknown>;
+  }): TraceRecord | undefined => {
+    const { type, taskId, skill } = event;
+    const current = active.get(taskId);
+    if (type === "execution.failed" || type === "execution.confirmed" ||
+        type === "skill.responded" || type === "task.completed") {
+      if (!current) return;
+      active.delete(taskId);
+      const outcome = type === "execution.failed" || event.data?.status === "failed"
+        ? "failed" : event.data?.decision === "rejected" ? "rejected" : "succeeded";
+      return current.recorder.end(current.span.context, outcome);
+    }
+    const stage = type === "discovery.completed" ? "discovery" :
+      type === "execution.requested" ? "settlement" :
+      type === "skill.invoked" || type === "axl.send" ?
+        skill === "score_risk" ? "risk" : skill === "execute_intent" ? "execution" :
+        skill === "analyze_token" ? "research" : undefined : undefined;
+    if (!stage) return;
+    if (current) current.recorder.end(current.span.context, "succeeded");
+    if (active.size >= 2048) active.delete(active.keys().next().value!);
+    const recorder = new TraceRecorder({ logger: createTraceLogger() });
+    const span = recorder.start({ taskId, stage, transport: type === "axl.send" ? "axl" : "direct" });
+    active.set(taskId, { recorder, span });
+    return span.record;
+  };
+}

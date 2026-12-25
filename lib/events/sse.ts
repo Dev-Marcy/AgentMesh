@@ -12,7 +12,13 @@ export function sseHeaders(): HeadersInit {
 }
 
 export function sseData(data: unknown): string {
-  return `data: ${JSON.stringify(data)}\n\n`;
+  const id =
+    data !== null &&
+    typeof data === "object" &&
+    typeof (data as { id?: unknown }).id === "string"
+      ? `id: ${(data as { id: string }).id}\n`
+      : "";
+  return `${id}data: ${JSON.stringify(data)}\n\n`;
 }
 
 export function sseComment(text: string): string {

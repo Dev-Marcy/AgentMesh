@@ -1,17 +1,17 @@
 #!/usr/bin/env tsx
-import "dotenv/config";
+import { exitOnBadConfig } from "@/lib/config/load-env";
 import { AgentRunner } from "@/agents/shared/runner";
 import { isAuthorizedEvaluator } from "@/agents/shared/auth-stellar";
 import { StellarTestnetClient } from "@/lib/stellar/client";
-import { env } from "@/agents/shared/env";
-import { createTraceLogger, TraceRecorder } from "@/lib/tracing/trace";
+import { executionConfig } from "@/lib/config/runtime";
+import { meetsRiskThreshold } from "@/lib/risk/policy";
 
 const AGENT_NAME = "execution-node";
 const AXL_PORT = 9005;
 const A2A_PORT = 8005;
 
-const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT);
-const traceRecorder = new TraceRecorder({ logger: createTraceLogger() });
+exitOnBadConfig(AGENT_NAME, ["discovery", "execution", "endpoints"]);
+const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT, "executor");
 
 runner.skill("execute_intent", async (params, fromPeerId) => {
   const taskId = String(params.task_id ?? "unknown");
@@ -36,7 +36,14 @@ runner.skill("execute_intent", async (params, fromPeerId) => {
     payloadPreview: "Stellar registry role check PASSED: evaluator",
   });
 
-  if (!params.approved) {
+  if (params.approved !== true || !meetsRiskThreshold(params.risk_score)) {
+    await runner["emit"]({
+      taskId,
+      type: "execution.failed",
+      fromAgent: AGENT_NAME,
+      layer: "stellar",
+      payloadPreview: "Settlement refused: no approved risk evaluation",
+    });
     return { status: "skipped", reason: "risk rejected" };
   }
 
@@ -47,16 +54,11 @@ runner.skill("execute_intent", async (params, fromPeerId) => {
 });
 
 async function runSettlement(taskId: string, params: Record<string, unknown>) {
+  const settings = executionConfig(process.env);
   const client = new StellarTestnetClient(
-    env.stellarExecutorSecret,
-    env.stellarHorizonUrl
+    settings.secret,
+    settings.horizonUrl
   );
-  const settlement = traceRecorder.start({
-    taskId,
-    stage: "settlement",
-    agent: AGENT_NAME,
-    transport: "axl",
-  });
 
   await runner["emit"]({
     taskId,
@@ -69,8 +71,8 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
   try {
     const result = await client.settleAndRecordAudit({
       taskId,
-      destination: env.stellarExecutionDestination,
-      amountXlm: env.stellarExecutionAmountXlm,
+      destination: settings.destination,
+      amountXlm: settings.amountXlm,
       participants: ["research-alpha", "risk-sentinel", AGENT_NAME],
       riskScore: params.risk_score as number | undefined,
       riskDecision: "approved",
@@ -88,6 +90,11 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
         txHash: result.txHash,
         ledger: result.ledger,
         feeCharged: result.feeCharged,
+        auditKey: result.auditKey,
+        sourceAccount: result.sourceAccount,
+        destinationAccount: result.destinationAccount,
+        amountXlm: result.amountXlm,
+        participants: ["research-alpha", "risk-sentinel", AGENT_NAME],
         status: "succeeded",
         logs: [
           `payment ${result.amountXlm} XLM`,
@@ -95,10 +102,6 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
           `ledger ${result.ledger}`,
         ],
       },
-      trace: traceRecorder.succeed(
-        settlement.context,
-        `settled in ledger ${result.ledger}`
-      ),
     });
 
     await runner["emit"]({
@@ -123,15 +126,12 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
       },
     });
   } catch (error) {
-    const detail =
-      error instanceof Error ? error.message : "Stellar execution failed";
     await runner["emit"]({
       taskId,
       type: "execution.failed",
       fromAgent: AGENT_NAME,
       layer: "stellar",
-      payloadPreview: detail,
-      trace: traceRecorder.fail(settlement.context, detail),
+      payloadPreview: error instanceof Error ? error.message : "Stellar execution failed",
     });
   }
 }

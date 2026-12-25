@@ -1,12 +1,21 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { ArrowUpRight, CheckCircle2, Clock, Loader2, XCircle } from "lucide-react";
+import {
+  ArrowUpRight,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  PauseCircle,
+  XCircle,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
+import { SettlementVerifier } from "@/components/settlement-verifier";
 import { cn, formatTimestamp, shorten } from "@/lib/utils";
 import { AGENT_MESH } from "@/lib/constants";
 import type { ExecutionResult, Task } from "@/lib/types";
+import type { SettlementPauseState } from "@/lib/stellar/settlement-pause";
 
 const STATUS_VISUAL: Record<
   ExecutionResult["status"],
@@ -33,20 +42,44 @@ const EXECUTION_PLACEHOLDER: Partial<Record<Task["status"], string>> = {
 export function ExecutionPanel({
   execution,
   taskStatus,
+  settlementPause,
 }: {
   execution: ExecutionResult | null;
   taskStatus: Task["status"];
+  settlementPause?: SettlementPauseState | null;
 }) {
+  const pauseBanner = settlementPause?.paused ? (
+    <div
+      role="status"
+      className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning"
+    >
+      <PauseCircle className="mt-0.5 h-4 w-4 shrink-0" />
+      <span>
+        New settlements are paused ({settlementPause.source}):{" "}
+        {settlementPause.reason}
+      </span>
+    </div>
+  ) : null;
+
   if (!execution) {
     return (
       <Card className="border-dashed">
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <span className="text-settlement">●</span>
-            Execution
-          </CardTitle>
+          <div className="flex items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2">
+              <span className="text-settlement">●</span>
+              Execution
+            </CardTitle>
+            {settlementPause?.paused && (
+              <Badge variant="warning">
+                <PauseCircle className="h-3 w-3" />
+                Paused
+              </Badge>
+            )}
+          </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-3">
+          {pauseBanner}
           <div className="rounded-lg border border-dashed border-border bg-card-elevated/40 px-4 py-8 text-center font-mono text-xs text-foreground-dim">
             {EXECUTION_PLACEHOLDER[taskStatus] ?? "Waiting for the risk decision…"}
           </div>
@@ -73,16 +106,33 @@ export function ExecutionPanel({
               <span className="text-settlement">●</span>
               Stellar Testnet execution
             </CardTitle>
-            <Badge variant={visual.badge}>
-              <visual.Icon className={cn("h-3 w-3", visual.iconClass)} />
-              {visual.label}
-            </Badge>
+            <div className="flex shrink-0 items-center gap-2">
+              {settlementPause?.paused && (
+                <Badge variant="warning">
+                  <PauseCircle className="h-3 w-3" />
+                  Paused
+                </Badge>
+              )}
+              <Badge variant={visual.badge}>
+                <visual.Icon className={cn("h-3 w-3", visual.iconClass)} />
+                {visual.label}
+              </Badge>
+            </div>
           </div>
           <CardDescription className="font-mono text-xs">
             operation {execution.operationId}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          {!execution.blockedReason && pauseBanner}
+          {execution.blockedReason && (
+            <div
+              role="status"
+              className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning"
+            >
+              Queued without signing: {execution.blockedReason}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-4 text-sm">
             <Field label="chain">
               <span className="font-mono">{execution.chain}</span>
@@ -120,6 +170,8 @@ export function ExecutionPanel({
               </Field>
             )}
           </div>
+
+          {execution.txHash && <SettlementVerifier taskId={execution.taskId} />}
 
           {execution.logs.length > 0 && (
             <div>

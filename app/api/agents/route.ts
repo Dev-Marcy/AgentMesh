@@ -1,7 +1,14 @@
 import { NextResponse } from "next/server";
-import { discoverAgents } from "@/lib/stellar/registry";
+import { discoverRegistry } from "@/lib/stellar/registry";
 
-export async function GET() {
-  const agents = await discoverAgents();
-  return NextResponse.json({ agents });
+/** `?account=G...` re-reads one configured account; other accounts are refused. */
+export async function GET(request: Request) {
+  const only = new URL(request.url).searchParams.get("account") ?? undefined;
+  const result = await discoverRegistry({ only });
+  if (!result) {
+    return NextResponse.json({ error: "account_not_configured" }, { status: 404 });
+  }
+  return NextResponse.json(result, {
+    status: result.discovery.status === "failed" ? 503 : 200,
+  });
 }

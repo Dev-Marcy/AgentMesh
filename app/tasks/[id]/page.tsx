@@ -1,49 +1,40 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { ProxyRetryNotice } from "@/components/proxy-retry-notice";
+
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { TaskDetailClient } from "./task-detail-client";
-import type { Task, CoordinationEvent, ExecutionResult } from "@/lib/types";
+import { watchTask, type TaskDetail } from "@/lib/tasks/watch";
 
 export default function TaskPage() {
   const { id } = useParams<{ id: string }>();
-  const [task, setTask] = useState<Task | null>(null);
-  const [events, setEvents] = useState<CoordinationEvent[]>([]);
-  const [execution, setExecution] = useState<ExecutionResult | null>(null);
+  const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [retryKey, setRetryKey] = useState(0);
   const [loading, setLoading] = useState(true);
+  const watcher = useRef<ReturnType<typeof watchTask> | null>(null);
 
   useEffect(() => {
     if (!id) return;
-
-    // Initial fetch
-    fetch(`/api/tasks/${id}`)
-      .then((r) => r.json())
-      .then((d) => {
-        if (d.task) {
-          setTask(d.task);
-          setEvents(d.events ?? []);
-          setExecution(d.execution ?? null);
-        }
+    const current = watchTask(
+      id,
+      (next) => {
+        setDetail(next);
         setLoading(false);
-      })
-      .catch(() => setLoading(false));
+      },
+      { intervalMs: 2000 }
+    );
+    watcher.current = current;
+    return () => {
+      watcher.current = null;
+      current.stop();
+    };
+  }, [id, retryKey]);
 
-    // Poll for updates every 2s while task is running
-    const interval = setInterval(() => {
-      fetch(`/api/tasks/${id}`)
-        .then((r) => r.json())
-        .then((d) => {
-          if (d.task) {
-            setTask(d.task);
-            setEvents(d.events ?? []);
-            setExecution(d.execution ?? null);
-          }
-        })
-        .catch(() => {});
-    }, 2000);
-
-    return () => clearInterval(interval);
-  }, [id]);
+  // Includes revisions seen on the event stream before the next poll.
+  const announceRevision = useCallback((revision: number | undefined) => {
+    watcher.current?.announce(revision);
+  }, []);
 
   if (loading) {
     return (
@@ -56,16 +47,18 @@ export default function TaskPage() {
     );
   }
 
-  if (!task) {
+  if (!detail) {
     return (
       <div className="flex min-h-[60vh] items-center justify-center">
         <div className="text-center space-y-2">
-          <p className="text-lg font-medium">Task not found</p>
-          <p className="text-muted-foreground text-sm">ID: {id}</p>
+          <p className="text-lg font-medium">Task unavailable</p>
+          <ProxyRetryNotice message="This task may be missing or the server may be unavailable." onRetry={() => setRetryKey((key) => key + 1)} />
         </div>
       </div>
     );
   }
 
-  return <TaskDetailClient key={task.id} task={task} events={events} execution={execution} />;
+  return (
+    <TaskDetailClient key={detail.task.id} {...detail} onRevision={announceRevision} />
+  );
 }

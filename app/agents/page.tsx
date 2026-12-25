@@ -1,26 +1,14 @@
 import { Orbit } from "lucide-react";
-import { AgentCard } from "@/components/agent-card";
+import { AgentDirectory } from "@/components/agent-directory";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { MOCK_AGENTS } from "@/lib/mock/seed";
-import type { Agent } from "@/lib/types";
+import { discoverRegistry } from "@/lib/stellar/registry";
 
-async function getAgents(): Promise<Agent[]> {
-  try {
-    const base = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
-    const response = await fetch(`${base}/api/agents`, {
-      next: { revalidate: 30 },
-    });
-    if (!response.ok) return MOCK_AGENTS;
-    const json = await response.json();
-    return json.agents ?? MOCK_AGENTS;
-  } catch {
-    return MOCK_AGENTS;
-  }
-}
+// Prerendering would freeze one discovery result, including an outage, into the page.
+export const dynamic = "force-dynamic";
 
 export default async function AgentsPage() {
-  const agents = await getAgents();
+  const registry = await discoverRegistry();
 
   return (
     <div className="mx-auto w-full max-w-7xl px-6 py-12">
@@ -36,10 +24,6 @@ export default async function AgentsPage() {
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Badge variant="gensyn">
-            {agents.filter((agent) => agent.online).length}/{agents.length} online
-          </Badge>
-          <Badge variant="stellar">Stellar-sourced</Badge>
           <Badge variant="outline">Built for Stellar Meridian 2026</Badge>
         </div>
       </div>
@@ -60,23 +44,7 @@ export default async function AgentsPage() {
         </p>
       </div>
 
-      {agents.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border bg-card-elevated/30 p-16 text-center">
-          <Orbit className="mx-auto mb-3 h-8 w-8 text-foreground-dim" />
-          <div className="font-mono text-sm text-foreground-dim">
-            No Stellar Testnet agents found
-          </div>
-          <div className="mt-1 text-xs text-foreground-dim">
-            Run <code className="rounded bg-card px-1">pnpm stellar:bootstrap</code>.
-          </div>
-        </div>
-      ) : (
-        <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
-          {agents.map((agent) => (
-            <AgentCard key={agent.stellarAccount} agent={agent} />
-          ))}
-        </div>
-      )}
+      <AgentDirectory initial={registry} />
 
       <div className="mt-10 rounded-xl border border-border bg-card p-5">
         <div className="mb-4 font-mono text-[10px] uppercase tracking-wider text-foreground-dim">

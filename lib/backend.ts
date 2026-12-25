@@ -1,1 +1,3 @@
-export const BACKEND_URL = (process.env.BACKEND_URL ?? "http://localhost:4000").replace(/\/$/, "");
+import { endpointConfig } from "@/lib/config/runtime";
+
+export const BACKEND_URL = endpointConfig(process.env).backendUrl;

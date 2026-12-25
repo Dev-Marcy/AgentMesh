@@ -1,14 +1,14 @@
-import { config } from "dotenv";
-
-config({ path: ".env.local" });
-config();
+import "@/lib/config/load-env";
+import { networkConfig } from "@/lib/config/runtime";
 
 export const STELLAR_TESTNET = {
   network: "stellar-testnet",
-  horizonUrl:
-    process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org",
-  friendbotUrl:
-    process.env.STELLAR_FRIENDBOT_URL ?? "https://friendbot.stellar.org",
+  get horizonUrl() {
+    return networkConfig(process.env).horizonUrl;
+  },
+  get friendbotUrl() {
+    return networkConfig(process.env).friendbotUrl;
+  },
   explorerUrl: "https://stellar.expert/explorer/testnet",
 } as const;
 
@@ -17,4 +17,13 @@ export function configuredAgentAccounts(): string[] {
     .split(",")
     .map((account) => account.trim())
     .filter(Boolean);
+}
+
+/**
+ * Public executor G-address used by the read-only audit browser. The secret is
+ * never read here; when it is unset, the browser reports a configuration state.
+ */
+export function configuredExecutorAccount(): string | null {
+  const account = process.env.STELLAR_EXECUTOR_ACCOUNT?.trim();
+  return account || null;
 }

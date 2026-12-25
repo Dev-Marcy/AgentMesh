@@ -1,3 +1,5 @@
+import { TraceRecorder, createTraceLogger } from "@/lib/tracing/trace";
+import { ENVELOPE_MAX_BYTES, decodeRequestEnvelope, type DecodedRequest, type EnvelopeDecodeResult } from "@/lib/axl/envelope";
 /**
  * AgentRunner — base class for each agent process.
  *
@@ -11,35 +13,20 @@
  * this class, registers its skills, and calls `start()`.
  */
 import { createServer, IncomingMessage, ServerResponse } from "http";
+import type { AgentRole, CoordinationEvent } from "@/lib/types";
 import {
-  createTraceLogger,
-  TraceContextSchema,
-  TraceRecorder,
-  type TraceContext,
-  type TraceStage,
-} from "@/lib/tracing/trace";
-import type { CoordinationEvent } from "@/lib/types";
-
-export type SkillContext = {
-  /** Correlation from the caller, kept separate from the skill input. */
-  trace?: TraceContext;
-};
+  getSkillDefinition,
+  SKILL_NAMES,
+  SkillRegistrationError,
+  type SkillName,
+  type SkillRejectionReason,
+} from "../../lib/skills/catalogue";
+import { endpointConfig } from "@/lib/config/runtime";
 
 export type SkillHandler = (
   params: Record<string, unknown>,
-  fromPeerId?: string,
-  context?: SkillContext
+  fromPeerId?: string
 ) => Promise<unknown>;
-
-const traceRecorder = new TraceRecorder({ logger: createTraceLogger() });
-
-const SKILL_STAGE: Record<string, TraceStage> = {
-  analyze_token: "research",
-  gather_context: "research",
-  score_risk: "risk",
-  decide_go_no_go: "risk",
-  execute_intent: "execution",
-};
 
 export class AgentRunner {
   private skills = new Map<string, SkillHandler>();
@@ -48,11 +35,30 @@ export class AgentRunner {
   constructor(
     protected readonly agentName: string,
     protected readonly axlPort: number,
-    protected readonly a2aPort: number
+    protected readonly a2aPort: number,
+    protected readonly role?: AgentRole
   ) {}
 
-  /** Register an A2A skill handler */
-  skill(name: string, handler: SkillHandler): this {
+  /** Register an A2A skill handler after validating it against the catalogue */
+  skill(name: SkillName, handler: SkillHandler): this {
+    const definition = getSkillDefinition(name);
+    if (!definition) {
+      throw new SkillRegistrationError(
+        "unknown_skill",
+        name,
+        [`skill:${name}`],
+        `Unknown skill: ${name}`
+      );
+    }
+    if (this.role && definition.role !== this.role) {
+      const missing = [`role:${definition.role}`];
+      throw new SkillRegistrationError(
+        "role_mismatch",
+        name,
+        missing,
+        `Skill ${name} requires role ${definition.role}, not ${this.role}`
+      );
+    }
     this.skills.set(name, handler);
     return this;
   }
@@ -73,8 +79,7 @@ export class AgentRunner {
   /** Push a coordination event to the Next.js app store via its internal API */
   protected async emit(event: Omit<CoordinationEvent, "id" | "timestamp">): Promise<void> {
     const { nanoid } = await import("nanoid");
-    const appUrl =
-      process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
+    const { appUrl } = endpointConfig(process.env);
     try {
       await fetch(`${appUrl}/api/events`, {
         method: "POST",
@@ -100,139 +105,205 @@ export class AgentRunner {
       return;
     }
 
-    const body = await readBody(req);
-    let parsed: Record<string, unknown>;
+    let body: string;
+    try {
+      body = await readBody(req, ENVELOPE_MAX_BYTES);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "request_error";
+      const status = message === "request_too_large" ? 413 : 400;
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message },
+        })
+      );
+      return;
+    }
+
+    let parsed: unknown;
     try {
       parsed = JSON.parse(body);
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "invalid_json" }));
+      res.end(
+        JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "invalid_json" } })
+      );
       return;
     }
 
-    /* AXL wraps A2A in SendMessage format; extract the inner service request */
-    const innerText =
-      (parsed.params as Record<string, unknown> | undefined)
-        ?.message &&
-      (
-        (
-          (parsed.params as Record<string, unknown>).message as Record<
-            string,
-            unknown
-          >
-        ).parts as Array<{ text: string }> | undefined
-      )?.[0]?.text;
-
-    let skill: string;
-    let skillParams: Record<string, unknown>;
-    let incomingTrace: TraceContext | undefined;
-
-    if (innerText) {
-      try {
-        const inner = JSON.parse(innerText as string) as {
-          service: string;
-          request: {
-            method: string;
-            params: Record<string, unknown>;
-            trace?: unknown;
-          };
-        };
-        skill = inner.service ?? inner.request.method;
-        skillParams = inner.request.params ?? {};
-        incomingTrace = parseTraceContext(inner.request.trace);
-      } catch {
-        skill = (parsed.method as string) ?? "";
-        skillParams = (parsed.params as Record<string, unknown>) ?? {};
-      }
-    } else {
-      skill = (parsed.method as string) ?? "";
-      skillParams = (parsed.params as Record<string, unknown>) ?? {};
+    const decoded: EnvelopeDecodeResult = decodeRequestEnvelope(parsed);
+    if (!decoded.ok) {
+      const id = extractRequestId(parsed);
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          error: { code: decoded.code, message: decoded.error },
+        })
+      );
+      return;
     }
+
+    const envelope: DecodedRequest = decoded.value;
+    const skill = envelope.skill;
+    const skillParams = envelope.params;
+    const requestId = envelope.requestId;
 
     const fromPeerId =
       (req.headers["x-from-peer-id"] as string | undefined) ?? undefined;
 
+    const definition = getSkillDefinition(skill);
     const handler = this.skills.get(skill);
-    if (!handler) {
-      console.warn(`[${this.agentName}] Unknown skill: ${skill}`);
+    if (!definition || !handler) {
+      const reason: SkillRejectionReason = !definition
+        ? "unknown_skill"
+        : this.role && definition.role !== this.role
+          ? "role_mismatch"
+          : "missing_capabilities";
+      const missingCapabilities = !definition
+        ? [`skill:${skill}`]
+        : reason === "role_mismatch"
+          ? [`role:${definition.role}`]
+          : [`skill:${skill}`];
+      const message = definition
+        ? `Skill not registered: ${skill}`
+        : `Unknown skill: ${skill}`;
+      console.warn(`[${this.agentName}] ${message}`);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
-          id: parsed.id,
-          error: { code: -32601, message: `Unknown skill: ${skill}` },
+          id: requestId,
+          error: {
+            code: -32601,
+            message,
+            data: {
+              reason,
+              skill,
+              missingCapabilities,
+              knownSkills: SKILL_NAMES,
+            },
+          },
         })
       );
       return;
     }
 
-    const stage = SKILL_STAGE[skill];
-    const taskId =
-      typeof skillParams.task_id === "string" && skillParams.task_id.length > 0
-        ? skillParams.task_id
-        : incomingTrace?.taskId ?? "unknown";
-    const span = stage
-      ? traceRecorder.start({
-          taskId,
-          stage,
-          attempt: incomingTrace?.attempt,
-          agent: this.agentName,
-          transport: "axl",
-          traceId: incomingTrace?.traceId,
-          parentTraceId: incomingTrace?.parentTraceId,
-        })
-      : undefined;
-
-    console.log(`[${this.agentName}] ← ${skill} (from ${fromPeerId?.slice(0, 12) ?? "?"}…)`);
-
-    try {
-      const result = await handler(skillParams, fromPeerId, {
-        trace: incomingTrace,
-      });
-      const trace = span
-        ? traceRecorder.succeed(span.context, `${skill} completed`)
-        : undefined;
+    const validated = definition.input.safeParse(skillParams);
+    if (!validated.success) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
-          id: parsed.id,
+          id: requestId,
+          error: {
+            code: -32602,
+            message: `Invalid params for skill: ${skill}`,
+            data: {
+              reason: "invalid_input",
+              skill,
+              issues: validated.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            },
+          },
+        })
+      );
+      return;
+    }
+
+    console.log(`[${this.agentName}] ← ${skill} (from ${fromPeerId?.slice(0, 12) ?? "?"}…)`);
+
+    const recorder = new TraceRecorder({ logger: createTraceLogger() });
+    const taskId = skillParams.task_id;
+    const span = typeof taskId === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(taskId)
+      ? recorder.start({ taskId, stage: skill === "execute_intent" ? "execution" :
+          skill === "score_risk" ? "risk" : "research", transport: "axl" })
+      : undefined;
+    try {
+      const result = await handler(skillParams, fromPeerId);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: requestId,
           result,
-          ...(trace ? { trace } : {}),
+          trace: span && recorder.end(span.context, "succeeded"),
         })
       );
       console.log(`[${this.agentName}] → ${skill} responded`);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Internal error";
-      const trace = span ? traceRecorder.fail(span.context, message) : undefined;
-      console.error(`[${this.agentName}] ${skill} error:`, err);
+      if (span) recorder.end(span.context, "failed");
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
-          id: parsed.id,
+          id: requestId,
           error: {
             code: -32603,
-            message,
+            message: err instanceof Error ? err.message : "Internal error",
           },
-          ...(trace ? { trace } : {}),
         })
       );
     }
   }
 }
 
-function parseTraceContext(value: unknown): TraceContext | undefined {
-  if (!value) return undefined;
-  const parsed = TraceContextSchema.safeParse(value);
-  return parsed.success ? parsed.data : undefined;
+function extractRequestId(parsed: unknown): string | number | null {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const outerId = obj.id;
+  if (outerId === null || typeof outerId === "string" || typeof outerId === "number") {
+    if (outerId !== undefined) return outerId as string | number | null;
+  }
+  // Try to recover an inner request id from a nested SendMessage payload.
+  const maybeParts = (obj.params as Record<string, unknown> | undefined)?.message;
+  const text = (maybeParts as { parts?: { text?: string }[] } | undefined)?.parts?.[0]?.text;
+  if (typeof text === "string") {
+    try {
+      const inner = JSON.parse(text);
+      const innerId = (inner as Record<string, unknown>)?.request;
+      const reqId = (innerId as Record<string, unknown> | undefined)?.id;
+      if (reqId === null || typeof reqId === "string" || typeof reqId === "number") {
+        return (reqId ?? null) as string | number | null;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage, limit: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
-    req.on("error", reject);
+    let size = 0;
+    let settled = false;
+    const finish = (err?: Error, value?: string) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value ?? "");
+    };
+
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        chunks.length = 0;
+        finish(new Error("request_too_large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => finish(undefined, Buffer.concat(chunks).toString("utf-8")));
+    req.on("error", (err) => finish(err instanceof Error ? err : new Error("request_error")));
+    req.on("aborted", () => finish(new Error("request_aborted")));
+    req.on("close", () => {
+      if (!req.complete && !settled) finish(new Error("request_interrupted"));
+    });
   });
 }

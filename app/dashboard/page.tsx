@@ -1,17 +1,22 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { motion } from "framer-motion";
+import { nanoid } from "nanoid";
 import {
   ArrowRight,
   Cpu,
+  Download,
   FileSearch,
   Loader2,
+  Save,
   Shield,
   Shuffle,
+  Trash2,
   TrendingUp,
+  Upload,
   Wallet,
   Zap,
 } from "lucide-react";
@@ -19,7 +24,10 @@ import { Button } from "@/components/ui/button";
 import { Input, Textarea, Label } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
+import { openTaskSync } from "@/lib/tasks/sync";
 import { cn } from "@/lib/utils";
+import { DraftError, draftStore } from "@/lib/drafts";
+import { TaskCategorySchema } from "@/lib/types";
 import type { TaskCategory, TaskCreateInput } from "@/lib/types";
 
 const CATEGORIES: { value: TaskCategory; label: string; description: string; Icon: React.ComponentType<{ className?: string }> }[] = [
@@ -100,6 +108,26 @@ export default function DashboardPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const lastExample = useRef<TaskCreateInput | null>(null);
+  const [drafts, setDrafts] = useState<{ name: string; updatedAt: string; size: number }[]>([]);
+  const [draftName, setDraftName] = useState("");
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const draftFileRef = useRef<HTMLInputElement>(null);
+
+  // Drafts live in localStorage (external to React), so they are loaded into
+  // state on mount. Intentionally syncs external storage state once.
+  useEffect(() => {
+    try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setDrafts(draftStore.list());
+    } catch {
+      // Storage disabled: drafts are unavailable this session.
+    }
+  }, []);
+
+  // Request key per submitted payload. Entries are kept after success too, so a
+  // second click before navigation finishes resolves to the same task. Leaving
+  // the page unmounts this, so returning to submit the same task gets a new key.
+  const requestKeys = useRef(new Map<string, string>());
 
   function handleRandomExample() {
     const choices = EXAMPLE_TASKS.filter((example) => example !== lastExample.current);
@@ -115,22 +143,99 @@ export default function DashboardPage() {
     e.preventDefault();
     setError(null);
     setSubmitting(true);
+    const body = JSON.stringify({ title, prompt, category });
+    const requestKey = requestKeys.current.get(body) ?? nanoid();
+    requestKeys.current.set(body, requestKey);
     try {
       const res = await fetch("/api/tasks", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, prompt, category }),
+        headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
+        body,
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error ?? "Request failed");
       }
       const { task } = await res.json();
+      const sync = openTaskSync();
+      sync.announce(task.id, task.revision);
+      sync.close();
       router.push(`/tasks/${task.id}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleSaveDraft() {
+    setDraftError(null);
+    try {
+      draftStore.save({ name: draftName, title, prompt, category });
+      setDrafts(draftStore.list());
+    } catch (err) {
+      setDraftError(err instanceof DraftError ? err.message : "Failed to save draft");
+    }
+  }
+
+  function handleRestoreDraft(name: string) {
+    const draft = draftStore.restore(name);
+    if (!draft) return;
+    const parsedCategory = TaskCategorySchema.safeParse(draft.category);
+    setTitle(draft.title);
+    setPrompt(draft.prompt);
+    setCategory(parsedCategory.success ? parsedCategory.data : "execution-request");
+    setDraftName(draft.name);
+    setDraftError(null);
+    // Restoring a draft only populates the form; it never submits it.
+  }
+
+  async function handleRemoveDraft(name: string) {
+    setDraftError(null);
+    try {
+      if (draftStore.remove(name)) {
+        setDrafts(draftStore.list());
+        if (draftName === name) setDraftName("");
+      }
+    } catch (err) {
+      setDraftError(err instanceof DraftError ? err.message : "Failed to remove draft");
+    }
+  }
+
+  async function handleExportDrafts() {
+    setDraftError(null);
+    try {
+      const json = draftStore.export();
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `agentmesh-drafts-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setDraftError(err instanceof Error ? err.message : "Failed to export drafts");
+    }
+  }
+
+  async function handleImportFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setDraftError(null);
+    try {
+      const text = await file.text();
+      const result = draftStore.import(text);
+      if (!result.ok) {
+        setDraftError(result.message);
+        return;
+      }
+      setDrafts(draftStore.list());
+    } catch (err) {
+      setDraftError(err instanceof Error ? err.message : "Failed to import drafts");
+    } finally {
+      e.target.value = "";
     }
   }
 
@@ -279,6 +384,113 @@ export default function DashboardPage() {
                     <ArrowRight className="h-4 w-4" />
                   </Link>
                 </Button>
+              </CardContent>
+            </Card>
+          </motion.div>
+
+          <motion.div
+            initial={{ opacity: 0, x: 16 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.45, delay: 0.18 }}
+          >
+            <Card>
+              <CardHeader className="flex-row flex-wrap items-center justify-between gap-3">
+                <CardTitle className="flex items-center gap-2">
+                  <Save className="h-4 w-4 text-stellar" />
+                  Saved drafts
+                </CardTitle>
+                {drafts.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleExportDrafts}
+                    disabled={submitting}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Export
+                  </Button>
+                )}
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="space-y-2">
+                  <Label htmlFor="draft-name">Draft name</Label>
+                  <Input
+                    id="draft-name"
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    placeholder="My task draft"
+                    maxLength={100}
+                  />
+                  <Button
+                    type="button"
+                    onClick={handleSaveDraft}
+                    disabled={submitting || !draftName.trim()}
+                    className="w-full"
+                  >
+                    <Save className="h-3.5 w-3.5 mr-2" />
+                    {submitting ? "Saving…" : "Save draft"}
+                  </Button>
+                </div>
+
+                {draftError && (
+                  <div className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">
+                    {draftError}
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  {drafts.length === 0 ? (
+                    <p className="text-[11px] text-foreground-muted">No saved drafts.</p>
+                  ) : (
+                    drafts.map((draft) => (
+                      <div key={draft.name} className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="flex-1 text-left underline-offset-4 hover:underline"
+                          onClick={() => handleRestoreDraft(draft.name)}
+                        >
+                          {draft.name}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="danger"
+                          size="sm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemoveDraft(draft.name);
+                          }}
+                          aria-label={`Delete draft ${draft.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="space-y-2 pt-2 border-t border-border/50">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full"
+                    onClick={() => draftFileRef.current?.click()}
+                    disabled={submitting}
+                  >
+                    <Upload className="h-3.5 w-3.5 mr-2" />
+                    Import drafts
+                  </Button>
+                  <input
+                    ref={draftFileRef}
+                    type="file"
+                    accept=".json"
+                    hidden
+                    onChange={handleImportFileChange}
+                  />
+                </div>
               </CardContent>
             </Card>
           </motion.div>

@@ -7,7 +7,7 @@
 import { NextResponse } from "next/server";
 import { CoordinationEventSchema } from "@/lib/types";
 import bus from "@/lib/events/bus";
-import { appendEvent, updateTaskFromEvent } from "@/lib/store/tasks";
+import { appendEvent } from "@/lib/store/tasks";
 
 export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
@@ -21,7 +21,6 @@ export async function POST(request: Request) {
 
   const event = parsed.data;
   appendEvent(event);
-  updateTaskFromEvent(event);
   bus.publish(event);
 
   return NextResponse.json({ ok: true }, { status: 201 });

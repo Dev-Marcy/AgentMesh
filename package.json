@@ -13,7 +13,7 @@
     "server:start": "tsx -r tsconfig-paths/register server/index.ts",
     "server:dev": "tsx watch -r tsconfig-paths/register server/index.ts",
     "lint": "eslint",
-    "test": "tsx --test lib/stellar/client.test.ts lib/tracing/trace.test.ts",
+    "test": "tsx --test lib/stellar/client.test.ts lib/readiness.test.ts server/readiness-route.test.ts components/agent-directory.test.tsx lib/stellar/discovery.test.ts lib/tasks/watch.test.ts lib/stellar/activity.test.ts lib/compare.test.ts lib/events/inspector.test.ts lib/reports/report.test.ts lib/events/sse-hub.test.ts lib/drafts.test.ts scripts/verify-stellar-testnet.test.ts lib/llm/retryPolicy.test.ts lib/store/retention.test.ts server/create-task.test.ts lib/stellar/audit-history.test.ts lib/stellar/verify.test.ts lib/backend-proxy.test.ts server/shutdown.test.ts lib/stellar/account-lock.test.ts lib/risk/policy.test.ts lib/skills/dispatch.test.ts lib/stellar/preflight.test.ts agents/research-alpha/skills.test.ts lib/deployment/smoke.test.ts lib/events/stream.test.ts lib/tasks/projection.test.ts lib/axl/simulator.test.ts lib/stellar/settlement-pause.test.ts lib/config/runtime.test.ts server/scheduler.test.ts lib/tracing/trace.test.ts",
     "typecheck": "tsc --noEmit",
     "agents:research": "tsx watch agents/research-alpha/index.ts",
     "agents:risk": "tsx watch agents/risk-sentinel/index.ts",
@@ -23,7 +23,12 @@
     "axl:verify": "bash scripts/verify-topology.sh",
     "stellar:bootstrap": "tsx scripts/bootstrap-stellar-testnet.ts",
     "stellar:verify": "tsx scripts/verify-stellar-testnet.ts",
-    "stack:up": "bash scripts/start-axl.sh && pnpm agents:all"
+    "stack:doctor": "tsx scripts/doctor.ts",
+    "stack:up": "bash scripts/start-axl.sh && pnpm agents:all",
+    "archive:tasks": "tsx scripts/archive-tasks.ts",
+    "stellar:preflight": "tsx scripts/preflight-stellar-testnet.ts",
+    "smoke:deployment": "tsx -r tsconfig-paths/register scripts/deployment-smoke.ts",
+    "axl:simulate": "tsx scripts/axl-simulator.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.91.1",
